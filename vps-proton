@@ -507,7 +507,7 @@ cmd_install() {
         install -m 755 "$self_path" "$INSTALL_BIN"
     elif [[ -z "$self_path" ]]; then
         log_info "Downloading $APP_NAME to $INSTALL_BIN..."
-        curl -fsSL "$RAW_URL" -o "$INSTALL_BIN"
+        curl -fsSL "${RAW_URL}?t=$(date +%s)" -o "$INSTALL_BIN"
         chmod 755 "$INSTALL_BIN"
     else
         chmod 755 "$INSTALL_BIN"
@@ -612,7 +612,7 @@ cmd_reinstall() {
         local tmp_bin
         tmp_bin=$(mktemp)
         log_info "Fetching latest $APP_NAME from GitHub..."
-        curl -fsSL "$RAW_URL" -o "$tmp_bin"
+        curl -fsSL "${RAW_URL}?t=$(date +%s)" -o "$tmp_bin"
         chmod +x "$tmp_bin"
         exec "$tmp_bin" install
     else
