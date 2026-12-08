@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.9"
+VERSION="1.0.10"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 API_RAW_URL="https://api.github.com/repos/${REPO}/contents/vps-proton?ref=${BRANCH}"
@@ -292,11 +292,12 @@ EOF
     iptables -w -t mangle -N "$CHAIN_OUT" 2>/dev/null || iptables -w -t mangle -F "$CHAIN_OUT"
     iptables -w -t mangle -N "$CHAIN_POST" 2>/dev/null || iptables -w -t mangle -F "$CHAIN_POST"
 
-    # Mark inbound connections arriving on WAN_IF (both CONNMARK and packet MARK for src_valid_mark compatibility)
+    # Mark inbound connections arriving on WAN_IF; restore mark on ALL interfaces in PREROUTING
+    # (so Docker/bridged container replies to inbound WAN connections also bypass wg-proton) and in OUTPUT.
     if ! iptables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$BYPASS_MARK" 2>/dev/null; then
         log_warn "iptables conntrack/CONNMARK unavailable; using IP/SSH-port bypass only."
     else
-        iptables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
+        iptables -w -t mangle -A "$CHAIN_PRE" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
         iptables -w -t mangle -A "$CHAIN_OUT" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
     fi
 
@@ -329,7 +330,7 @@ EOF
             ip6tables -w -t mangle -N "$CHAIN_PRE" 2>/dev/null || ip6tables -w -t mangle -F "$CHAIN_PRE" 2>/dev/null || true
             ip6tables -w -t mangle -N "$CHAIN_OUT" 2>/dev/null || ip6tables -w -t mangle -F "$CHAIN_OUT" 2>/dev/null || true
             ip6tables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF6" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$BYPASS_MARK" 2>/dev/null || true
-            ip6tables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF6" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
+            ip6tables -w -t mangle -A "$CHAIN_PRE" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
             ip6tables -w -t mangle -A "$CHAIN_OUT" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
             for port in $ssh_ports; do
                 ip6tables -w -t mangle -A "$CHAIN_OUT" -p tcp --sport "$port" -j MARK --set-mark "$BYPASS_MARK" 2>/dev/null || true
