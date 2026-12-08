@@ -24,8 +24,10 @@ Designed for maximum throughput and minimal overhead—and works seamlessly with
 Run on your Ubuntu VPS (Ubuntu 20.04 / 22.04 / 24.04+):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Alireza/vps-proton/main/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/arnnis/vps-proton/main/vps-proton | sudo bash
 ```
+
+You can also run any command directly with the single script (for example, `bash <(curl -fsSL https://raw.githubusercontent.com/arnnis/vps-proton/main/vps-proton) switch` or `sudo vps-proton switch` after installing).
 
 ---
 
