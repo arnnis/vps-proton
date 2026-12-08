@@ -12,9 +12,23 @@ RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/vps-proton"
 
 INSTALL_BIN="/usr/local/bin/vps-proton"
 ETC_DIR="/etc/vps-proton"
-CONFIGS_DIR="/etc/vps-proton/configs"
 ACTIVE_FILE="/etc/vps-proton/active"
 ENV_FILE="/etc/vps-proton/config.env"
+
+resolve_user_home() {
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        local h
+        h=$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)
+        if [[ -n "$h" ]]; then
+            echo "$h"
+            return
+        fi
+    fi
+    echo "${HOME:-/root}"
+}
+
+USER_HOME="$(resolve_user_home)"
+CONFIGS_DIR="${VPS_PROTON_CONFIGS_DIR:-${USER_HOME}/vps-proton-configs}"
 
 RUN_DIR="/run/vps-proton"
 WG_IF="wg-proton"
@@ -382,6 +396,9 @@ cmd_add() {
 
     tr -d '\r' <"$src" >"$dest"
     chmod 600 "$dest"
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        chown "$SUDO_USER:$SUDO_USER" "$dest" 2>/dev/null || true
+    fi
     log_ok "Added config '$target_name' -> $dest"
 }
 
@@ -516,16 +533,23 @@ cmd_install() {
         chmod 755 "$INSTALL_BIN"
     fi
 
-    mkdir -p "$CONFIGS_DIR"
+    mkdir -p "$ETC_DIR" "$CONFIGS_DIR"
     chmod 700 "$ETC_DIR" "$CONFIGS_DIR"
+    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+        chown "$SUDO_USER:$SUDO_USER" "$CONFIGS_DIR" 2>/dev/null || true
+    fi
 
     if [[ ! -f "$ENV_FILE" ]]; then
-        cat >"$ENV_FILE" <<'EOF'
-# Optional overrides for vps-proton
-# Comma/space-separated SSH ports to exclude (leave empty to auto-detect):
+        cat >"$ENV_FILE" <<EOF
+# Configuration for vps-proton
+CONFIGS_DIR="$CONFIGS_DIR"
+
+# Optional: comma/space-separated SSH ports to exclude (leave empty to auto-detect):
 # SSH_PORTS="22"
 EOF
         chmod 600 "$ENV_FILE"
+    elif ! grep -q '^CONFIGS_DIR=' "$ENV_FILE"; then
+        echo "CONFIGS_DIR=\"$CONFIGS_DIR\"" >>"$ENV_FILE"
     fi
 
     apply_sysctl
@@ -619,6 +643,7 @@ EOF
 }
 
 main() {
+    load_env
     local default_cmd="help"
     if [[ $# -eq 0 && ! -f "$0" ]]; then
         default_cmd="install"

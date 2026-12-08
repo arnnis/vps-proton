@@ -9,7 +9,7 @@ Designed for maximum throughput and minimal overhead—and works seamlessly with
 - **One-command install & clean uninstall** (`systemd` service included, auto-starts on boot)
 - **SSH always reachable** — auto-detects `sshd` port(s) and uses kernel policy-based routing (`ip rule` + `CONNMARK`) so SSH never drops
 - **VLESS / V2Ray friendly** — inbound connections to your VPS public IP reply via the WAN interface, while all outbound VPS & proxy traffic routes through Proton VPN
-- **Easy config switching** — store multiple Proton `.conf` files in `/etc/vps-proton/configs/` and switch by name or interactive menu
+- **Easy config switching** — store multiple Proton `.conf` files in `~/vps-proton-configs/` and switch by name or interactive menu
 - **Zero performance penalty**:
   - Pure kernel-space WireGuard (`wireguard` module)
   - Auto-calculated optimal `MTU` (`WAN_MTU - 80`, max `1420`) + `TCPMSS --clamp-mss-to-pmtu`
@@ -35,14 +35,14 @@ You can also run any command directly with the single script (for example, `bash
 
 1. **Add your Proton VPN WireGuard `.conf` files**
 
-   Download one or more WireGuard `.conf` files from your Proton VPN dashboard and place them in `/etc/vps-proton/configs/`:
+   Download one or more WireGuard `.conf` files from your Proton VPN dashboard and place them in `~/vps-proton-configs/`:
 
    ```bash
    sudo vps-proton add ~/nl-free-01.conf
    sudo vps-proton add ~/ch-01.conf switzerland
    ```
 
-   Or copy `.conf` files directly into `/etc/vps-proton/configs/`.
+   Or copy `.conf` files directly into `~/vps-proton-configs/` (no `sudo` needed to copy files there).
 
 2. **Switch / Start a connection**
 
@@ -71,7 +71,7 @@ You can also run any command directly with the single script (for example, `bash
 | Command | Description |
 |---|---|
 | `sudo vps-proton install` | Install dependencies, sysctl tuning, and `vps-proton.service` |
-| `sudo vps-proton add <file.conf> [name]` | Copy a Proton `.conf` file into `/etc/vps-proton/configs/` |
+| `sudo vps-proton add <file.conf> [name]` | Copy a Proton `.conf` file into `~/vps-proton-configs/` |
 | `sudo vps-proton list` | List all saved configs and highlight the active one |
 | `sudo vps-proton switch [name]` | Switch to a config (interactive menu if `name` is omitted) |
 | `sudo vps-proton start` / `stop` / `restart` | Control the VPN service |
@@ -85,6 +85,9 @@ You can also run any command directly with the single script (for example, `bash
 Optional overrides can be set in `/etc/vps-proton/config.env`:
 
 ```bash
+# Config folder path (defaults to ~/vps-proton-configs)
+CONFIGS_DIR="/home/ubuntu/vps-proton-configs"
+
 # Override auto-detected SSH ports (space or comma-separated)
 SSH_PORTS="22"
 ```
