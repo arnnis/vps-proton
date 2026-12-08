@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.5"
+VERSION="1.0.6"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 API_RAW_URL="https://api.github.com/repos/${REPO}/contents/vps-proton?ref=${BRANCH}"
@@ -13,8 +13,19 @@ RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/vps-proton"
 
 download_latest() {
     local dest="$1"
-    curl -fsSL -H "Accept: application/vnd.github.raw" "$API_RAW_URL" -o "$dest" 2>/dev/null \
-        || curl -fsSL "$RAW_URL" -o "$dest"
+    local tmp
+    tmp=$(mktemp)
+    if ! (curl -fsSL -H "Accept: application/vnd.github.raw" "$API_RAW_URL" -o "$tmp" 2>/dev/null \
+        || curl -fsSL "$RAW_URL" -o "$tmp"); then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ ! -s "$tmp" ]] || ! bash -n "$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        return 1
+    fi
+    mv -f "$tmp" "$dest"
+    chmod 755 "$dest"
 }
 
 INSTALL_BIN="/usr/local/bin/vps-proton"
@@ -254,7 +265,10 @@ EOF
     while ip -4 rule del priority 100 2>/dev/null; do :; done
     while ip -4 rule del priority 101 2>/dev/null; do :; done
     ip -4 rule add fwmark "$BYPASS_MARK" table "$BYPASS_TABLE" priority 100
-    ip -4 rule add from "$WAN_IP" table "$BYPASS_TABLE" priority 101
+    local ip4
+    while IFS= read -r ip4; do
+        [[ -n "$ip4" ]] && ip -4 rule add from "$ip4" table "$BYPASS_TABLE" priority 101
+    done < <(ip -4 -o addr show dev "$WAN_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u)
 
     # Setup isolated iptables mangle chains
     iptables -w -t mangle -N "$CHAIN_PRE" 2>/dev/null || iptables -w -t mangle -F "$CHAIN_PRE"
@@ -331,6 +345,12 @@ teardown_bypass_routing() {
     while ip -4 rule del priority 100 2>/dev/null; do :; done
     while ip -4 rule del priority 101 2>/dev/null; do :; done
     ip -4 route flush table "$BYPASS_TABLE" 2>/dev/null || true
+    # Clean any orphaned wg-quick policy rules if wg-quick down didn't run
+    if ! is_wg_up; then
+        while ip -4 rule del table 51820 2>/dev/null; do :; done
+        ip -4 rule del table main suppress_prefixlength 0 2>/dev/null || true
+        ip -4 route flush table 51820 2>/dev/null || true
+    fi
 
     if command -v ip6tables >/dev/null 2>&1; then
         while ip6tables -w -t mangle -D PREROUTING -j "$CHAIN_PRE" 2>/dev/null; do :; done
@@ -343,6 +363,11 @@ teardown_bypass_routing() {
     while ip -6 rule del priority 100 2>/dev/null; do :; done
     while ip -6 rule del priority 101 2>/dev/null; do :; done
     ip -6 route flush table "$BYPASS_TABLE" 2>/dev/null || true
+    if ! is_wg_up; then
+        while ip -6 rule del table 51820 2>/dev/null; do :; done
+        ip -6 rule del table main suppress_prefixlength 0 2>/dev/null || true
+        ip -6 route flush table 51820 2>/dev/null || true
+    fi
 }
 
 setup_dns() {
@@ -420,9 +445,14 @@ cmd_up() {
     # Verify tunnel connectivity; automatically roll back if WireGuard cannot reach the internet
     log_info "Verifying Proton VPN tunnel connectivity..."
     local vpn_ip=""
-    vpn_ip=$(curl -4 -s --max-time 8 https://api.ipify.org 2>/dev/null || curl -4 -s --max-time 8 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2}' || true)
-    if [[ -z "$vpn_ip" ]]; then
-        log_err "Tunnel came up but outbound connectivity failed (handshake/DNS/endpoint unreachable). Rolling back automatically to keep VPS reachable!"
+    # Probe IP literal first to trigger WireGuard handshake without waiting on DNS
+    vpn_ip=$(curl -4 -s --max-time 6 https://1.1.1.1/cdn-cgi/trace 2>/dev/null | awk -F= '/^ip=/{print $2}' | tr -d '\r\n' || true)
+    if [[ ! "$vpn_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        vpn_ip=$(curl -4 -s --max-time 6 https://api.ipify.org 2>/dev/null | tr -d '\r\n' || true)
+    fi
+    if [[ ! "$vpn_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+        log_err "Tunnel came up but outbound connectivity failed (handshake/endpoint unreachable). Rolling back automatically!"
+        wg show "$WG_IF" 2>/dev/null || true
         cmd_down
         exit 1
     fi
@@ -516,6 +546,9 @@ cmd_switch() {
     target="${target%.conf}"
     resolve_config_path "$target" >/dev/null || die "Config '$target' not found in $CONFIGS_DIR."
 
+    local prev_active=""
+    prev_active=$(get_active_name 2>/dev/null || true)
+
     echo "$target" >"$ACTIVE_FILE"
     chmod 600 "$ACTIVE_FILE"
     log_info "Switched active config to: ${BOLD}$target${NC}"
@@ -524,10 +557,18 @@ cmd_switch() {
         if ! systemctl restart "$APP_NAME.service"; then
             log_err "Failed to start $APP_NAME.service. Recent logs:"
             journalctl -u "$APP_NAME.service" -n 20 --no-pager 2>/dev/null || true
+            if [[ -n "$prev_active" ]]; then
+                echo "$prev_active" >"$ACTIVE_FILE"
+            fi
             return 1
         fi
     else
-        cmd_up
+        if ! cmd_up; then
+            if [[ -n "$prev_active" ]]; then
+                echo "$prev_active" >"$ACTIVE_FILE"
+            fi
+            return 1
+        fi
     fi
 
     sleep 1
