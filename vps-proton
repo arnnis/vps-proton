@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.11"
+VERSION="1.0.12"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 API_RAW_URL="https://api.github.com/repos/${REPO}/contents/vps-proton?ref=${BRANCH}"
@@ -276,18 +276,7 @@ EOF
     sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
     sysctl -w "net.ipv4.conf.${WAN_IF}.rp_filter=2" >/dev/null 2>&1 || true
 
-    # Route bypassed traffic (SSH + inbound WAN replies) directly via the untouched 'main' table.
-    # wg-quick puts its 0.0.0.0/0 route in table 51820 and never modifies 'main', so 'lookup main'
-    # preserves exact provider gateway/onlink/subnet routes without reconstructing them.
-    while ip -4 rule del priority 100 2>/dev/null; do :; done
-    while ip -4 rule del priority 101 2>/dev/null; do :; done
-    ip -4 rule add fwmark "$BYPASS_MARK" lookup main priority 100
-    local ip4
-    while IFS= read -r ip4; do
-        [[ -n "$ip4" ]] && ip -4 rule add from "$ip4" lookup main priority 101
-    done < <(ip -4 -o addr show dev "$WAN_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u)
-
-    # Setup isolated iptables mangle chains
+    # Setup isolated iptables mangle chains (ip rules are added AFTER wg-quick up so priority 100/101 stays ABOVE wg-quick's 32764/32765)
     iptables -w -t mangle -N "$CHAIN_PRE" 2>/dev/null || iptables -w -t mangle -F "$CHAIN_PRE"
     iptables -w -t mangle -N "$CHAIN_OUT" 2>/dev/null || iptables -w -t mangle -F "$CHAIN_OUT"
     iptables -w -t mangle -N "$CHAIN_POST" 2>/dev/null || iptables -w -t mangle -F "$CHAIN_POST"
@@ -297,8 +286,8 @@ EOF
     # Restore mark on ALL interfaces in PREROUTING (covers Docker container replies) and in OUTPUT.
     if iptables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF" -m conntrack --ctdir ORIGINAL -j CONNMARK --set-mark "$BYPASS_MARK" 2>/dev/null \
         || iptables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$BYPASS_MARK" 2>/dev/null; then
-        iptables -w -t mangle -A "$CHAIN_PRE" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
-        iptables -w -t mangle -A "$CHAIN_OUT" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
+        iptables -w -t mangle -A "$CHAIN_PRE" -m connmark --mark "$BYPASS_MARK" -j CONNMARK --restore-mark
+        iptables -w -t mangle -A "$CHAIN_OUT" -m connmark --mark "$BYPASS_MARK" -j CONNMARK --restore-mark
     else
         log_warn "iptables conntrack/CONNMARK unavailable; using IP/SSH-port bypass only."
     fi
@@ -321,21 +310,17 @@ EOF
     iptables -w -t mangle -I OUTPUT 1 -j "$CHAIN_OUT"
     iptables -w -t mangle -I POSTROUTING 1 -j "$CHAIN_POST"
 
-    # IPv6 bypass routing (if VPS has IPv6 WAN)
+    # IPv6 mangle bypass (if VPS has IPv6 WAN)
     if [[ -n "${WAN_IF6:-}" && -n "${WAN_IP6:-}" ]]; then
-        while ip -6 rule del priority 100 2>/dev/null; do :; done
-        while ip -6 rule del priority 101 2>/dev/null; do :; done
-        ip -6 rule add fwmark "$BYPASS_MARK" lookup main priority 100 2>/dev/null || true
-        ip -6 rule add from "$WAN_IP6" lookup main priority 101 2>/dev/null || true
-
         if command -v ip6tables >/dev/null 2>&1; then
             ip6tables -w -t mangle -N "$CHAIN_PRE" 2>/dev/null || ip6tables -w -t mangle -F "$CHAIN_PRE" 2>/dev/null || true
             ip6tables -w -t mangle -N "$CHAIN_OUT" 2>/dev/null || ip6tables -w -t mangle -F "$CHAIN_OUT" 2>/dev/null || true
             ip6tables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF6" -m conntrack --ctdir ORIGINAL -j CONNMARK --set-mark "$BYPASS_MARK" 2>/dev/null \
                 || ip6tables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF6" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$BYPASS_MARK" 2>/dev/null || true
-            ip6tables -w -t mangle -A "$CHAIN_PRE" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
-            ip6tables -w -t mangle -A "$CHAIN_OUT" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
+            ip6tables -w -t mangle -A "$CHAIN_PRE" -m connmark --mark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
+            ip6tables -w -t mangle -A "$CHAIN_OUT" -m connmark --mark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
             for port in $ssh_ports; do
+                ip6tables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF6" -p tcp --dport "$port" -j MARK --set-mark "$BYPASS_MARK" 2>/dev/null || true
                 ip6tables -w -t mangle -A "$CHAIN_OUT" -p tcp --sport "$port" -j MARK --set-mark "$BYPASS_MARK" 2>/dev/null || true
             done
             while ip6tables -w -t mangle -D PREROUTING -j "$CHAIN_PRE" 2>/dev/null; do :; done
@@ -343,6 +328,29 @@ EOF
             ip6tables -w -t mangle -I PREROUTING 1 -j "$CHAIN_PRE" 2>/dev/null || true
             ip6tables -w -t mangle -I OUTPUT 1 -j "$CHAIN_OUT" 2>/dev/null || true
         fi
+    fi
+}
+
+apply_bypass_ip_rules() {
+    # MUST be called AFTER wg-quick up!
+    # wg-quick adds its rules without an explicit priority, so Linux assigns (lowest_nonzero_prio - 1).
+    # Running this after wg-quick ensures wg-quick gets ~32764/32765 and our priority 100/101 rules ALWAYS run first.
+    while ip -4 rule del priority 100 2>/dev/null; do :; done
+    while ip -4 rule del priority 101 2>/dev/null; do :; done
+    ip -4 rule add fwmark "$BYPASS_MARK" lookup main priority 100
+    local ip4
+    while IFS= read -r ip4; do
+        [[ -n "$ip4" ]] && ip -4 rule add from "$ip4" lookup main priority 101
+    done < <(ip -4 -o addr show dev "$WAN_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u)
+
+    if [[ -n "${WAN_IF6:-}" && -n "${WAN_IP6:-}" ]]; then
+        while ip -6 rule del priority 100 2>/dev/null; do :; done
+        while ip -6 rule del priority 101 2>/dev/null; do :; done
+        ip -6 rule add fwmark "$BYPASS_MARK" lookup main priority 100 2>/dev/null || true
+        local ip6
+        while IFS= read -r ip6; do
+            [[ -n "$ip6" ]] && ip -6 rule add from "$ip6" lookup main priority 101 2>/dev/null || true
+        done < <(ip -6 -o addr show dev "$WAN_IF6" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u)
     fi
 }
 
@@ -461,6 +469,7 @@ cmd_up() {
         exit 1
     fi
 
+    apply_bypass_ip_rules
     setup_dns "${DNS_SERVERS:-}"
 
     # Verify tunnel connectivity; automatically roll back if WireGuard cannot reach the internet
