@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.1"
+VERSION="1.0.2"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/vps-proton"
@@ -201,8 +201,9 @@ EOF
     chmod 600 "$STATE_FILE"
 
     # Populate bypass routing table 100 with original WAN default route
+    # 'onlink' is required for /32 or link-local VPS gateways (e.g. 169.254.255.1)
     if [[ -n "$WAN_GW" ]]; then
-        ip -4 route replace default via "$WAN_GW" dev "$WAN_IF" table "$BYPASS_TABLE"
+        ip -4 route replace default via "$WAN_GW" dev "$WAN_IF" onlink table "$BYPASS_TABLE"
     else
         ip -4 route replace default dev "$WAN_IF" scope link table "$BYPASS_TABLE"
     fi
