@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.3"
+VERSION="1.0.4"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 API_RAW_URL="https://api.github.com/repos/${REPO}/contents/vps-proton?ref=${BRANCH}"
@@ -170,9 +170,21 @@ prepare_runtime_config() {
     local has_mtu
     has_mtu=$(grep -icE '^\s*MTU\s*=' <<<"$clean_src" || true)
 
-    # Strip DNS = lines from runtime config so wg-quick doesn't fail when resolvconf is absent
+    # Keep only valid WireGuard / wg-quick directives (strips DNS and Proton-specific keys like VPNAccelerator=on)
     local body
-    body=$(grep -ivE '^\s*DNS\s*=' <<<"$clean_src")
+    body=$(awk '
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || substr(line, 1, 1) == "#") next
+            low = tolower(line)
+            if (low == "[interface]" || low == "[peer]") { print line; next }
+            if (low ~ /^(privatekey|address|listenport|fwmark|mtu|table|preup|postup|predown|postdown|saveconfig|publickey|presharedkey|allowedips|endpoint|persistentkeepalive)[[:space:]]*=/) {
+                print line
+            }
+        }
+    ' <<<"$clean_src")
 
     # If IPv6 is disabled on this VPS, strip IPv6 addresses/routes so wg-quick doesn't fail
     local ipv6_disabled=0
@@ -701,7 +713,7 @@ cmd_menu() {
         case "$opt" in
             1) cmd_switch || true ;;
             2) cmd_status || true ;;
-            3) systemctl restart "$APP_NAME.service" && log_ok "VPN started/restarted." || true ;;
+            3) if systemctl restart "$APP_NAME.service"; then log_ok "VPN started/restarted."; else journalctl -u "$APP_NAME.service" -n 15 --no-pager 2>/dev/null || true; fi ;;
             4) systemctl stop "$APP_NAME.service" && log_ok "VPN stopped." || true ;;
             5) cmd_reinstall; break ;;
             6) cmd_uninstall; break ;;
