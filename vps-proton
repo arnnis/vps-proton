@@ -397,7 +397,7 @@ cmd_add() {
     tr -d '\r' <"$src" >"$dest"
     chmod 600 "$dest"
     if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-        chown "$SUDO_USER:$SUDO_USER" "$dest" 2>/dev/null || true
+        chown "$SUDO_USER:$(id -gn "$SUDO_USER" 2>/dev/null || echo "$SUDO_USER")" "$dest" 2>/dev/null || true
     fi
     log_ok "Added config '$target_name' -> $dest"
 }
@@ -534,9 +534,12 @@ cmd_install() {
     fi
 
     mkdir -p "$ETC_DIR" "$CONFIGS_DIR"
-    chmod 700 "$ETC_DIR" "$CONFIGS_DIR"
+    chmod 700 "$ETC_DIR"
+    chmod 755 "$CONFIGS_DIR"
     if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-        chown "$SUDO_USER:$SUDO_USER" "$CONFIGS_DIR" 2>/dev/null || true
+        local target_grp
+        target_grp=$(id -gn "$SUDO_USER" 2>/dev/null || echo "$SUDO_USER")
+        chown -R "$SUDO_USER:$target_grp" "$CONFIGS_DIR" 2>/dev/null || true
     fi
 
     if [[ ! -f "$ENV_FILE" ]]; then
