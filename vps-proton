@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.6"
+VERSION="1.0.7"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 API_RAW_URL="https://api.github.com/repos/${REPO}/contents/vps-proton?ref=${BRANCH}"
@@ -109,10 +109,24 @@ detect_ssh_ports() {
         ports=$(grep -ihE '^\s*Port\s+[0-9]+' /etc/ssh/sshd_config /etc/ssh/sshd_config.d/*.conf 2>/dev/null | awk '{print $2}' | sort -nu | tr '\n' ' ' || true)
     fi
 
+    # Ubuntu 22.10+/24.04 systemd ssh.socket activation
+    if command -v systemctl >/dev/null 2>&1; then
+        local sock_ports
+        sock_ports=$(systemctl cat ssh.socket 2>/dev/null | awk -F= '/^[[:space:]]*ListenStream=/{print $2}' | sed -E 's/.*:([0-9]+)$/\1/' | grep -E '^[0-9]+$' | tr '\n' ' ' || true)
+        [[ -n "${sock_ports// /}" ]] && ports="$ports $sock_ports"
+    fi
+
+    # Always include the server port of the current active SSH session if present
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        local active_ssh_port
+        active_ssh_port=$(awk '{print $4}' <<<"$SSH_CONNECTION")
+        [[ "$active_ssh_port" =~ ^[0-9]+$ ]] && ports="$ports $active_ssh_port"
+    fi
+
     if [[ -z "${ports// /}" ]]; then
         ports="22"
     fi
-    echo "$ports" | xargs
+    tr ' ' '\n' <<<"$ports" | grep -E '^[0-9]+$' | sort -nu | tr '\n' ' ' | xargs
 }
 
 detect_wan() {
@@ -220,11 +234,22 @@ prepare_runtime_config() {
     fi
     if [[ "$strip_ipv6" -eq 1 ]]; then
         body=$(sed -E '/^[[:space:]]*(Address|AllowedIPs)[[:space:]]*=/ { s/,[[:space:]]*[0-9a-fA-F]*:[0-9a-fA-F:]*(\/[0-9]+)?//g; s/[0-9a-fA-F]*:[0-9a-fA-F:]*(\/[0-9]+)?,[[:space:]]*//g }' <<<"$body")
+        # Also filter out IPv6 DNS servers when IPv6 is stripped
+        if [[ -n "${DNS_SERVERS:-}" ]]; then
+            DNS_SERVERS=$(tr ' ' '\n' <<<"$DNS_SERVERS" | grep -v ':' | tr '\n' ' ' | xargs || true)
+        fi
     fi
 
     if [[ "$has_mtu" -eq 0 ]]; then
         body=$(awk -v mtu="$WG_MTU" '
             /^\[Interface\]/ && !done { print; print "MTU = " mtu; done=1; next }
+            { print }
+        ' <<<"$body")
+    fi
+
+    if ! grep -iqE '^\s*PersistentKeepalive\s*=' <<<"$body"; then
+        body=$(awk '
+            /^\[Peer\]/ && !done { print; print "PersistentKeepalive = 25"; done=1; next }
             { print }
         ' <<<"$body")
     fi
@@ -376,14 +401,14 @@ setup_dns() {
 
     if systemctl is-active --quiet systemd-resolved 2>/dev/null && command -v resolvectl >/dev/null 2>&1; then
         # shellcheck disable=SC2086
-        resolvectl dns "$WG_IF" $dns_list
-        resolvectl domain "$WG_IF" "~."
+        resolvectl dns "$WG_IF" $dns_list 2>/dev/null || log_warn "resolvectl dns failed"
+        resolvectl domain "$WG_IF" "~." 2>/dev/null || log_warn "resolvectl domain failed"
     elif command -v resolvconf >/dev/null 2>&1; then
         # shellcheck disable=SC2086
-        printf "nameserver %s\n" $dns_list | resolvconf -a "$WG_IF" -m 0 -x
+        printf "nameserver %s\n" $dns_list | resolvconf -a "$WG_IF" -m 0 -x 2>/dev/null || log_warn "resolvconf failed"
     else
         if [[ -f /etc/resolv.conf && ! -f "$RESOLV_BAK" ]]; then
-            cp -L /etc/resolv.conf "$RESOLV_BAK"
+            cp -L /etc/resolv.conf "$RESOLV_BAK" 2>/dev/null || true
         fi
         : >/etc/resolv.conf
         for ns in $dns_list; do
@@ -430,13 +455,18 @@ cmd_up() {
     log_info "Starting $APP_NAME using config: ${BOLD}$active_name${NC}"
     log_info "WAN: $WAN_IF ($WAN_IP via ${WAN_GW:-on-link}), WG MTU: $WG_MTU, Excluded SSH port(s): $ssh_ports"
 
+    # Rollback trap: if anything fails mid-startup, cleanly tear down so the VPS is never left broken
+    local up_succeeded=0
+    trap 'if [[ "$up_succeeded" -eq 0 ]]; then log_err "Startup aborted unexpectedly; rolling back..."; cmd_down 2>/dev/null || true; fi' ERR EXIT
+
     prepare_runtime_config "$src_conf"
     setup_bypass_routing "$ssh_ports"
 
     if ! wg-quick up "$RUNTIME_CONF"; then
         log_err "wg-quick failed to bring up $WG_IF. Rolling back routing rules..."
-        teardown_bypass_routing
-        rm -f "$RUNTIME_CONF" "$STATE_FILE"
+        cmd_down 2>/dev/null || true
+        up_succeeded=1
+        trap - ERR EXIT
         exit 1
     fi
 
@@ -453,13 +483,17 @@ cmd_up() {
     if [[ ! "$vpn_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         log_err "Tunnel came up but outbound connectivity failed (handshake/endpoint unreachable). Rolling back automatically!"
         wg show "$WG_IF" 2>/dev/null || true
-        cmd_down
+        cmd_down 2>/dev/null || true
+        up_succeeded=1
+        trap - ERR EXIT
         exit 1
     fi
     if [[ "$vpn_ip" == "$WAN_IP" ]]; then
         log_warn "Outbound IP ($vpn_ip) still matches WAN IP ($WAN_IP); check AllowedIPs in your config."
     fi
 
+    up_succeeded=1
+    trap - ERR EXIT
     log_ok "Proton VPN WireGuard is UP ($active_name) -> Outbound IP: $vpn_ip | SSH excluded on port(s): $ssh_ports"
 }
 
