@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.0"
+VERSION="1.0.1"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/${BRANCH}/vps-proton"
@@ -167,6 +167,15 @@ prepare_runtime_config() {
     local body
     body=$(grep -ivE '^\s*DNS\s*=' <<<"$clean_src")
 
+    # If IPv6 is disabled on this VPS, strip IPv6 addresses/routes so wg-quick doesn't fail
+    local ipv6_disabled=0
+    if [[ ! -f /proc/net/if_inet6 ]] || [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" == "1" ]]; then
+        ipv6_disabled=1
+    fi
+    if [[ "$ipv6_disabled" -eq 1 ]]; then
+        body=$(sed -E '/^\s*(Address|AllowedIPs)\s*=/ { s/,[[:space:]]*[0-9a-fA-F:]+(\/[0-9]+)?//g; s/[0-9a-fA-F:]+(\/[0-9]+)?,[[:space:]]*//g }' <<<"$body")
+    fi
+
     if [[ "$has_mtu" -eq 0 ]]; then
         body=$(awk -v mtu="$WG_MTU" '
             /^\[Interface\]/ && !done { print; print "MTU = " mtu; done=1; next }
@@ -210,10 +219,12 @@ EOF
     iptables -w -t mangle -N "$CHAIN_POST" 2>/dev/null || iptables -w -t mangle -F "$CHAIN_POST"
 
     # Mark new inbound connections arriving on WAN_IF (covers SSH, VLESS, etc. replies)
-    iptables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$BYPASS_MARK"
-
-    # Restore mark on outbound replies for inbound WAN connections
-    iptables -w -t mangle -A "$CHAIN_OUT" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark
+    if ! iptables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF" -m conntrack --ctstate NEW -j CONNMARK --set-mark "$BYPASS_MARK" 2>/dev/null; then
+        log_warn "iptables conntrack/CONNMARK unavailable; using IP/SSH-port bypass only."
+    else
+        # Restore mark on outbound replies for inbound WAN connections
+        iptables -w -t mangle -A "$CHAIN_OUT" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
+    fi
 
     # Explicit SSH sport bypass (ensures existing or pre-established SSH sessions never drop)
     for port in $ssh_ports; do
@@ -221,7 +232,7 @@ EOF
     done
 
     # Clamp TCP MSS to PMTU on WireGuard interface to prevent fragmentation
-    iptables -w -t mangle -A "$CHAIN_POST" -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
+    iptables -w -t mangle -A "$CHAIN_POST" -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || true
 
     # Ensure single jump rule at top of each hook
     while iptables -w -t mangle -D PREROUTING -j "$CHAIN_PRE" 2>/dev/null; do :; done
@@ -412,7 +423,11 @@ cmd_switch() {
     log_info "Switched active config to: ${BOLD}$target${NC}"
 
     if systemctl is-enabled --quiet "$APP_NAME.service" 2>/dev/null; then
-        systemctl restart "$APP_NAME.service"
+        if ! systemctl restart "$APP_NAME.service"; then
+            log_err "Failed to start $APP_NAME.service. Recent logs:"
+            journalctl -u "$APP_NAME.service" -n 20 --no-pager 2>/dev/null || true
+            return 1
+        fi
     else
         cmd_up
     fi
@@ -620,8 +635,37 @@ cmd_reinstall() {
     fi
 }
 
+sync_installed_if_outdated() {
+    local installed_ver=""
+    installed_ver=$(grep -m1 '^VERSION=' "$INSTALL_BIN" 2>/dev/null | cut -d'"' -f2 || true)
+    if [[ "$installed_ver" != "$VERSION" ]]; then
+        log_info "Updating installed $APP_NAME ($installed_ver -> $VERSION)..."
+        if [[ -f "$0" && "$(readlink -f "$0")" != "$INSTALL_BIN" ]]; then
+            install -m 755 "$(readlink -f "$0")" "$INSTALL_BIN"
+        elif [[ ! -f "$0" ]]; then
+            curl -fsSL "${RAW_URL}?t=$(date +%s)" -o "$INSTALL_BIN"
+            chmod 755 "$INSTALL_BIN"
+        fi
+        mkdir -p "$ETC_DIR" "$CONFIGS_DIR"
+        chmod 700 "$ETC_DIR"
+        chmod 755 "$CONFIGS_DIR"
+        if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
+            local target_grp
+            target_grp=$(id -gn "$SUDO_USER" 2>/dev/null || echo "$SUDO_USER")
+            chown -R "$SUDO_USER:$target_grp" "$CONFIGS_DIR" 2>/dev/null || true
+        fi
+        if [[ ! -f "$ENV_FILE" ]]; then
+            printf 'CONFIGS_DIR="%s"\n' "$CONFIGS_DIR" >"$ENV_FILE"
+            chmod 600 "$ENV_FILE"
+        elif ! grep -q '^CONFIGS_DIR=' "$ENV_FILE"; then
+            echo "CONFIGS_DIR=\"$CONFIGS_DIR\"" >>"$ENV_FILE"
+        fi
+    fi
+}
+
 cmd_menu() {
     require_root
+    sync_installed_if_outdated
     while true; do
         echo ""
         echo -e "${BOLD}=== $APP_NAME v$VERSION ===${NC}"
