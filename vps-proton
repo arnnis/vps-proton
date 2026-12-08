@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.8"
+VERSION="1.0.9"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 API_RAW_URL="https://api.github.com/repos/${REPO}/contents/vps-proton?ref=${BRANCH}"
@@ -57,8 +57,9 @@ RESOLV_BAK="/run/vps-proton/resolv.conf.bak"
 SERVICE_FILE="/etc/systemd/system/vps-proton.service"
 SYSCTL_FILE="/etc/sysctl.d/99-vps-proton.conf"
 
+CONFIRM_FILE="/run/vps-proton/confirmed"
 BYPASS_TABLE="100"
-BYPASS_MARK="0x100"
+BYPASS_MARK="0xca6d"
 CHAIN_PRE="VPS_PROTON_PRE"
 CHAIN_OUT="VPS_PROTON_OUT"
 CHAIN_POST="VPS_PROTON_POST"
@@ -219,7 +220,7 @@ prepare_runtime_config() {
             if (line == "" || substr(line, 1, 1) == "#") next
             low = tolower(line)
             if (low == "[interface]" || low == "[peer]") { print line; next }
-            if (low ~ /^(privatekey|address|listenport|fwmark|mtu|table|preup|postup|predown|postdown|saveconfig|publickey|presharedkey|allowedips|endpoint|persistentkeepalive)[[:space:]]*=/) {
+            if (low ~ /^(privatekey|address|listenport|fwmark|mtu|preup|postup|predown|postdown|saveconfig|publickey|presharedkey|allowedips|endpoint|persistentkeepalive)[[:space:]]*=/) {
                 print line
             }
         }
@@ -275,24 +276,15 @@ EOF
     sysctl -w net.ipv4.conf.all.rp_filter=2 >/dev/null 2>&1 || true
     sysctl -w "net.ipv4.conf.${WAN_IF}.rp_filter=2" >/dev/null 2>&1 || true
 
-    # Populate bypass routing table 100 with original WAN default route
-    # Add explicit /32 link route + 'onlink' + 'src' for link-local/off-subnet VPS gateways (e.g. 169.254.255.1)
-    if [[ -n "$WAN_GW" ]]; then
-        ip -4 route replace "${WAN_GW}/32" dev "$WAN_IF" scope link table "$BYPASS_TABLE" 2>/dev/null || true
-        ip -4 route replace default via "$WAN_GW" dev "$WAN_IF" src "$WAN_IP" onlink table "$BYPASS_TABLE" 2>/dev/null \
-            || ip -4 route replace default via "$WAN_GW" dev "$WAN_IF" onlink table "$BYPASS_TABLE" 2>/dev/null \
-            || ip -4 route replace default via "$WAN_GW" dev "$WAN_IF" table "$BYPASS_TABLE"
-    else
-        ip -4 route replace default dev "$WAN_IF" scope link table "$BYPASS_TABLE"
-    fi
-
-    # Clean any stale rules first, then add priority rules before wg-quick's rule
+    # Route bypassed traffic (SSH + inbound WAN replies) directly via the untouched 'main' table.
+    # wg-quick puts its 0.0.0.0/0 route in table 51820 and never modifies 'main', so 'lookup main'
+    # preserves exact provider gateway/onlink/subnet routes without reconstructing them.
     while ip -4 rule del priority 100 2>/dev/null; do :; done
     while ip -4 rule del priority 101 2>/dev/null; do :; done
-    ip -4 rule add fwmark "$BYPASS_MARK" table "$BYPASS_TABLE" priority 100
+    ip -4 rule add fwmark "$BYPASS_MARK" lookup main priority 100
     local ip4
     while IFS= read -r ip4; do
-        [[ -n "$ip4" ]] && ip -4 rule add from "$ip4" table "$BYPASS_TABLE" priority 101
+        [[ -n "$ip4" ]] && ip -4 rule add from "$ip4" lookup main priority 101
     done < <(ip -4 -o addr show dev "$WAN_IF" scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sort -u)
 
     # Setup isolated iptables mangle chains
@@ -328,16 +320,10 @@ EOF
 
     # IPv6 bypass routing (if VPS has IPv6 WAN)
     if [[ -n "${WAN_IF6:-}" && -n "${WAN_IP6:-}" ]]; then
-        if [[ -n "${WAN_GW6:-}" ]]; then
-            ip -6 route replace default via "$WAN_GW6" dev "$WAN_IF6" onlink table "$BYPASS_TABLE" 2>/dev/null \
-                || ip -6 route replace default via "$WAN_GW6" dev "$WAN_IF6" table "$BYPASS_TABLE" 2>/dev/null || true
-        else
-            ip -6 route replace default dev "$WAN_IF6" table "$BYPASS_TABLE" 2>/dev/null || true
-        fi
         while ip -6 rule del priority 100 2>/dev/null; do :; done
         while ip -6 rule del priority 101 2>/dev/null; do :; done
-        ip -6 rule add fwmark "$BYPASS_MARK" table "$BYPASS_TABLE" priority 100 2>/dev/null || true
-        ip -6 rule add from "$WAN_IP6" table "$BYPASS_TABLE" priority 101 2>/dev/null || true
+        ip -6 rule add fwmark "$BYPASS_MARK" lookup main priority 100 2>/dev/null || true
+        ip -6 rule add from "$WAN_IP6" lookup main priority 101 2>/dev/null || true
 
         if command -v ip6tables >/dev/null 2>&1; then
             ip6tables -w -t mangle -N "$CHAIN_PRE" 2>/dev/null || ip6tables -w -t mangle -F "$CHAIN_PRE" 2>/dev/null || true
@@ -555,6 +541,32 @@ read_tty() {
     fi
 }
 
+start_ssh_watchdog() {
+    mkdir -p "$RUN_DIR"
+    rm -f "$CONFIRM_FILE"
+    # Detached watchdog: if user loses SSH and cannot confirm within 20s, automatically revert
+    nohup bash -c "sleep 20; if [[ ! -f '$CONFIRM_FILE' ]]; then '$INSTALL_BIN' down >/dev/null 2>&1 || true; systemctl stop '$APP_NAME.service' >/dev/null 2>&1 || true; fi" >/dev/null 2>&1 &
+}
+
+confirm_ssh_watchdog() {
+    if [[ -r /dev/tty ]]; then
+        echo ""
+        echo -e "${YELLOW}[SAFETY]${NC} Press ${BOLD}Enter${NC} within 20 seconds to confirm SSH still works (auto-reverts if not)..."
+        local _ack=""
+        if read -t 20 -r _ack </dev/tty; then
+            touch "$CONFIRM_FILE"
+            log_ok "Confirmed! VPN will stay UP."
+            return 0
+        else
+            log_warn "No confirmation received within 20s — reverting VPN to protect SSH."
+            systemctl stop "$APP_NAME.service" 2>/dev/null || cmd_down 2>/dev/null || true
+            return 1
+        fi
+    else
+        touch "$CONFIRM_FILE"
+    fi
+}
+
 cmd_switch() {
     require_root "switch"
     [[ -d "$CONFIGS_DIR" ]] || die "Config directory $CONFIGS_DIR does not exist. Run install first."
@@ -588,8 +600,10 @@ cmd_switch() {
     chmod 600 "$ACTIVE_FILE"
     log_info "Switched active config to: ${BOLD}$target${NC}"
 
+    start_ssh_watchdog
     if systemctl is-enabled --quiet "$APP_NAME.service" 2>/dev/null; then
         if ! systemctl restart "$APP_NAME.service"; then
+            touch "$CONFIRM_FILE"
             log_err "Failed to start $APP_NAME.service. Recent logs:"
             journalctl -u "$APP_NAME.service" -n 20 --no-pager 2>/dev/null || true
             if [[ -n "$prev_active" ]]; then
@@ -599,6 +613,7 @@ cmd_switch() {
         fi
     else
         if ! cmd_up; then
+            touch "$CONFIRM_FILE"
             if [[ -n "$prev_active" ]]; then
                 echo "$prev_active" >"$ACTIVE_FILE"
             fi
@@ -606,7 +621,6 @@ cmd_switch() {
         fi
     fi
 
-    sleep 1
     local pub_ip=""
     pub_ip=$(curl -4 -s --max-time 5 https://api.ipify.org 2>/dev/null || curl -4 -s --max-time 5 https://ifconfig.me 2>/dev/null || true)
     if [[ -n "$pub_ip" ]]; then
@@ -614,6 +628,7 @@ cmd_switch() {
     else
         log_warn "Could not verify outbound IPv4 (check 'sudo $APP_NAME status')."
     fi
+    confirm_ssh_watchdog || return 1
 }
 
 cmd_status() {
@@ -866,7 +881,7 @@ cmd_menu() {
         case "$opt" in
             1) cmd_switch || true ;;
             2) cmd_status || true ;;
-            3) if systemctl restart "$APP_NAME.service"; then log_ok "VPN started/restarted."; else journalctl -u "$APP_NAME.service" -n 15 --no-pager 2>/dev/null || true; fi ;;
+            3) start_ssh_watchdog; if systemctl restart "$APP_NAME.service"; then log_ok "VPN started/restarted."; confirm_ssh_watchdog || true; else touch "$CONFIRM_FILE"; journalctl -u "$APP_NAME.service" -n 15 --no-pager 2>/dev/null || true; fi ;;
             4) systemctl stop "$APP_NAME.service" && log_ok "VPN stopped." || true ;;
             5) cmd_reinstall; break ;;
             6) cmd_uninstall; break ;;
