@@ -5,7 +5,7 @@ set -euo pipefail
 # while excluding SSH (and inbound WAN replies) for uninterrupted access.
 
 APP_NAME="vps-proton"
-VERSION="1.0.7"
+VERSION="1.0.8"
 REPO="${VPS_PROTON_REPO:-arnnis/vps-proton}"
 BRANCH="${VPS_PROTON_BRANCH:-main}"
 API_RAW_URL="https://api.github.com/repos/${REPO}/contents/vps-proton?ref=${BRANCH}"
@@ -242,14 +242,14 @@ prepare_runtime_config() {
 
     if [[ "$has_mtu" -eq 0 ]]; then
         body=$(awk -v mtu="$WG_MTU" '
-            /^\[Interface\]/ && !done { print; print "MTU = " mtu; done=1; next }
+            tolower($0) == "[interface]" && !done { print; print "MTU = " mtu; done=1; next }
             { print }
         ' <<<"$body")
     fi
 
     if ! grep -iqE '^\s*PersistentKeepalive\s*=' <<<"$body"; then
         body=$(awk '
-            /^\[Peer\]/ && !done { print; print "PersistentKeepalive = 25"; done=1; next }
+            tolower($0) == "[peer]" && !done { print; print "PersistentKeepalive = 25"; done=1; next }
             { print }
         ' <<<"$body")
     fi
@@ -308,8 +308,9 @@ EOF
         iptables -w -t mangle -A "$CHAIN_OUT" -m connmark --ctmark "$BYPASS_MARK" -j CONNMARK --restore-mark 2>/dev/null || true
     fi
 
-    # Explicit SSH sport bypass (ensures existing or pre-established SSH sessions never drop)
+    # Explicit SSH bypass on both PREROUTING (dport) and OUTPUT (sport) for pre-established sessions
     for port in $ssh_ports; do
+        iptables -w -t mangle -A "$CHAIN_PRE" -i "$WAN_IF" -p tcp --dport "$port" -j MARK --set-mark "$BYPASS_MARK"
         iptables -w -t mangle -A "$CHAIN_OUT" -p tcp --sport "$port" -j MARK --set-mark "$BYPASS_MARK"
     done
 
@@ -456,17 +457,17 @@ cmd_up() {
     log_info "WAN: $WAN_IF ($WAN_IP via ${WAN_GW:-on-link}), WG MTU: $WG_MTU, Excluded SSH port(s): $ssh_ports"
 
     # Rollback trap: if anything fails mid-startup, cleanly tear down so the VPS is never left broken
-    local up_succeeded=0
-    trap 'if [[ "$up_succeeded" -eq 0 ]]; then log_err "Startup aborted unexpectedly; rolling back..."; cmd_down 2>/dev/null || true; fi' ERR EXIT
+    UP_IN_PROGRESS=1
+    trap 'if [[ "${UP_IN_PROGRESS:-0}" -eq 1 ]]; then UP_IN_PROGRESS=0; log_err "Startup aborted unexpectedly; rolling back..."; cmd_down 2>/dev/null || true; fi' ERR EXIT
 
     prepare_runtime_config "$src_conf"
     setup_bypass_routing "$ssh_ports"
 
     if ! wg-quick up "$RUNTIME_CONF"; then
         log_err "wg-quick failed to bring up $WG_IF. Rolling back routing rules..."
-        cmd_down 2>/dev/null || true
-        up_succeeded=1
+        UP_IN_PROGRESS=0
         trap - ERR EXIT
+        cmd_down 2>/dev/null || true
         exit 1
     fi
 
@@ -483,16 +484,16 @@ cmd_up() {
     if [[ ! "$vpn_ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
         log_err "Tunnel came up but outbound connectivity failed (handshake/endpoint unreachable). Rolling back automatically!"
         wg show "$WG_IF" 2>/dev/null || true
-        cmd_down 2>/dev/null || true
-        up_succeeded=1
+        UP_IN_PROGRESS=0
         trap - ERR EXIT
+        cmd_down 2>/dev/null || true
         exit 1
     fi
     if [[ "$vpn_ip" == "$WAN_IP" ]]; then
         log_warn "Outbound IP ($vpn_ip) still matches WAN IP ($WAN_IP); check AllowedIPs in your config."
     fi
 
-    up_succeeded=1
+    UP_IN_PROGRESS=0
     trap - ERR EXIT
     log_ok "Proton VPN WireGuard is UP ($active_name) -> Outbound IP: $vpn_ip | SSH excluded on port(s): $ssh_ports"
 }
@@ -800,9 +801,11 @@ cmd_reinstall() {
         local tmp_bin
         tmp_bin=$(mktemp)
         log_info "Fetching latest $APP_NAME from GitHub..."
-        download_latest "$tmp_bin"
-        chmod +x "$tmp_bin"
-        exec "$tmp_bin" install
+        if ! download_latest "$tmp_bin"; then
+            rm -f "$tmp_bin"
+            die "Failed to download latest $APP_NAME from GitHub."
+        fi
+        exec bash -c 'trap "rm -f \"$1\"" EXIT; "$1" install' _ "$tmp_bin"
     else
         cmd_install
     fi
@@ -816,8 +819,7 @@ sync_installed_if_outdated() {
         if [[ -f "$0" && "$(readlink -f "$0")" != "$INSTALL_BIN" ]]; then
             install -m 755 "$(readlink -f "$0")" "$INSTALL_BIN"
         elif [[ ! -f "$0" ]]; then
-            download_latest "$INSTALL_BIN"
-            chmod 755 "$INSTALL_BIN"
+            download_latest "$INSTALL_BIN" || log_warn "Could not auto-update $INSTALL_BIN; continuing with existing binary."
         fi
         mkdir -p "$ETC_DIR" "$CONFIGS_DIR"
         chmod 700 "$ETC_DIR"
