@@ -355,8 +355,7 @@ cmd_list() {
 
     if [[ "${#names[@]}" -eq 0 ]]; then
         log_warn "No .conf files found in $CONFIGS_DIR"
-        echo "Copy your Proton VPN WireGuard .conf files into: $CONFIGS_DIR/"
-        echo "Or run: sudo $APP_NAME add /path/to/proton.conf [name]"
+        echo "Put your Proton VPN WireGuard .conf files into: $CONFIGS_DIR/"
         return 0
     fi
 
@@ -372,49 +371,30 @@ cmd_list() {
     done
 }
 
-cmd_add() {
-    require_root "add"
-    local src="${1:-}"
-    local custom_name="${2:-}"
-
-    [[ -n "$src" ]] || die "Usage: $APP_NAME add <path-to-file.conf> [name]"
-    [[ -f "$src" ]] || die "File not found: $src"
-
-    mkdir -p "$CONFIGS_DIR"
-    chmod 700 "$CONFIGS_DIR"
-
-    local target_name
-    if [[ -n "$custom_name" ]]; then
-        target_name="${custom_name%.conf}"
+read_tty() {
+    local prompt="$1"
+    local varname="$2"
+    if [[ -r /dev/tty ]]; then
+        read -rp "$prompt" "$varname" </dev/tty
     else
-        target_name="$(basename "$src" .conf)"
+        read -rp "$prompt" "$varname"
     fi
-
-    # Sanitize name to safe characters
-    target_name="${target_name//[^a-zA-Z0-9._-]/_}"
-    local dest="$CONFIGS_DIR/${target_name}.conf"
-
-    tr -d '\r' <"$src" >"$dest"
-    chmod 600 "$dest"
-    if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" ]]; then
-        chown "$SUDO_USER:$(id -gn "$SUDO_USER" 2>/dev/null || echo "$SUDO_USER")" "$dest" 2>/dev/null || true
-    fi
-    log_ok "Added config '$target_name' -> $dest"
 }
 
 cmd_switch() {
     require_root "switch"
-    [[ -d "$CONFIGS_DIR" ]] || die "Config directory $CONFIGS_DIR does not exist. Run: sudo $APP_NAME install"
+    [[ -d "$CONFIGS_DIR" ]] || die "Config directory $CONFIGS_DIR does not exist. Run install first."
 
     local target="${1:-}"
     local names=()
     mapfile -t names < <(list_config_names)
-    [[ "${#names[@]}" -gt 0 ]] || die "No .conf files found in $CONFIGS_DIR. Add one first with: sudo $APP_NAME add <file.conf>"
+    [[ "${#names[@]}" -gt 0 ]] || die "No .conf files found in $CONFIGS_DIR. Put your .conf files there first."
 
     if [[ -z "$target" ]]; then
         cmd_list
         echo ""
-        read -rp "Select config by number or name: " choice
+        local choice=""
+        read_tty "Select config by number or name: " choice || true
         [[ -n "$choice" ]] || die "No selection made."
 
         if [[ "$choice" =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#names[@]} )); then
@@ -580,9 +560,7 @@ EOF
     echo ""
     echo "Next steps:"
     echo "  1. Put your Proton VPN WireGuard .conf files in: $CONFIGS_DIR/"
-    echo "     (or run: sudo $APP_NAME add /path/to/proton.conf)"
-    echo "  2. Select and start one: sudo $APP_NAME switch"
-    echo "  3. Check status & IP:    sudo $APP_NAME status"
+    echo "  2. Run 'sudo $APP_NAME' (or the curl command again) to open the menu and select a config."
 }
 
 cmd_uninstall() {
@@ -607,7 +585,7 @@ cmd_uninstall() {
 
     if [[ "$purge" -eq 0 && -d "$ETC_DIR" ]]; then
         local ans="n"
-        read -rp "Remove all saved configs in $ETC_DIR? [y/N]: " ans || ans="n"
+        read_tty "Remove config settings in $ETC_DIR (your $CONFIGS_DIR folder is kept)? [y/N]: " ans || ans="n"
         if [[ "$ans" =~ ^[Yy]$ ]]; then
             purge=1
         fi
@@ -624,17 +602,73 @@ cmd_uninstall() {
     log_ok "$APP_NAME uninstalled cleanly."
 }
 
+is_installed() {
+    [[ -x "$INSTALL_BIN" && -f "$SERVICE_FILE" ]]
+}
+
+cmd_reinstall() {
+    require_root "reinstall"
+    if [[ ! -f "$0" || "$(readlink -f "$0")" == "$INSTALL_BIN" ]]; then
+        local tmp_bin
+        tmp_bin=$(mktemp)
+        log_info "Fetching latest $APP_NAME from GitHub..."
+        curl -fsSL "$RAW_URL" -o "$tmp_bin"
+        chmod +x "$tmp_bin"
+        exec "$tmp_bin" install
+    else
+        cmd_install
+    fi
+}
+
+cmd_menu() {
+    require_root
+    while true; do
+        echo ""
+        echo -e "${BOLD}=== $APP_NAME v$VERSION ===${NC}"
+        local active="none"
+        active=$(get_active_name 2>/dev/null || echo "none")
+        if is_wg_up; then
+            echo -e "Status: ${GREEN}UP${NC} (active: ${CYAN}$active${NC})"
+        else
+            echo -e "Status: ${RED}DOWN${NC} (active: ${CYAN}$active${NC})"
+        fi
+        echo "Configs: $CONFIGS_DIR"
+        echo ""
+        echo "  1) Switch / Select VPN config"
+        echo "  2) Status & Public IP"
+        echo "  3) Start / Restart VPN"
+        echo "  4) Stop VPN"
+        echo "  5) Reinstall / Update"
+        echo "  6) Uninstall"
+        echo "  0) Exit"
+        echo ""
+        local opt=""
+        read_tty "Choose an option [0-6]: " opt || break
+        case "$opt" in
+            1) cmd_switch || true ;;
+            2) cmd_status || true ;;
+            3) systemctl restart "$APP_NAME.service" && log_ok "VPN started/restarted." || true ;;
+            4) systemctl stop "$APP_NAME.service" && log_ok "VPN stopped." || true ;;
+            5) cmd_reinstall; break ;;
+            6) cmd_uninstall; break ;;
+            0|q|Q) break ;;
+            *) log_warn "Invalid option: $opt" ;;
+        esac
+    done
+}
+
 cmd_help() {
     cat <<EOF
 ${BOLD}$APP_NAME v$VERSION${NC} - Route all Ubuntu VPS traffic via Proton VPN WireGuard (SSH excluded)
 
 ${BOLD}Usage:${NC}
-  $APP_NAME <command> [options]
+  $APP_NAME              Open interactive menu (or install if not installed)
+  $APP_NAME <command>
 
 ${BOLD}Commands:${NC}
   install              Install dependencies, sysctl tuning, and systemd service
+  reinstall            Reinstall/update to latest version
   uninstall [--purge]  Stop VPN, restore routing, and remove service/binary
-  add <file> [name]    Add a WireGuard .conf file to $CONFIGS_DIR
   list | ls            List available connection configs
   switch | use [name]  Switch to a config (interactive menu if name omitted)
   start | up           Start VPN with the active config
@@ -647,17 +681,22 @@ EOF
 
 main() {
     load_env
-    local default_cmd="help"
-    if [[ $# -eq 0 && ! -f "$0" ]]; then
-        default_cmd="install"
+    local cmd="${1:-}"
+    if [[ -z "$cmd" ]]; then
+        if is_installed; then
+            cmd="menu"
+        else
+            cmd="install"
+        fi
+    else
+        shift || true
     fi
-    local cmd="${1:-$default_cmd}"
-    shift || true
 
     case "$cmd" in
+        menu)           cmd_menu ;;
         install)        cmd_install "$@" ;;
+        reinstall)      cmd_reinstall "$@" ;;
         uninstall)      cmd_uninstall "$@" ;;
-        add)            cmd_add "$@" ;;
         list|ls)        cmd_list "$@" ;;
         switch|use)     cmd_switch "$@" ;;
         up|start)       if systemctl is-enabled --quiet "$APP_NAME.service" 2>/dev/null && [[ "$cmd" == "start" ]]; then require_root "start"; systemctl start "$APP_NAME.service"; else cmd_up "$@"; fi ;;

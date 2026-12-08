@@ -19,7 +19,7 @@ Designed for maximum throughput and minimal overhead—and works seamlessly with
 
 ---
 
-## One-Command Install
+## One-Command Install & Menu
 
 Run on your Ubuntu VPS (Ubuntu 20.04 / 22.04 / 24.04+):
 
@@ -27,31 +27,21 @@ Run on your Ubuntu VPS (Ubuntu 20.04 / 22.04 / 24.04+):
 curl -fsSL https://raw.githubusercontent.com/arnnis/vps-proton/main/vps-proton | sudo bash
 ```
 
-You can also run any command directly with the single script (for example, `bash <(curl -fsSL https://raw.githubusercontent.com/arnnis/vps-proton/main/vps-proton) switch` or `sudo vps-proton switch` after installing).
+- **First run:** installs dependencies, kernel tuning, `systemd` service, and creates `~/vps-proton-configs/`.
+- **Already installed:** opens the interactive menu (**Switch config**, **Status & IP**, **Start/Stop**, **Reinstall/Update**, **Uninstall**). You can also open the menu anytime with `sudo vps-proton`.
 
 ---
 
 ## Quick Start
 
-1. **Add your Proton VPN WireGuard `.conf` files**
+1. **Put your Proton VPN WireGuard `.conf` files in `~/vps-proton-configs/`**
 
-   Download one or more WireGuard `.conf` files from your Proton VPN dashboard and place them in `~/vps-proton-configs/`:
+   Download one or more WireGuard `.conf` files from your Proton VPN dashboard and copy them into `~/vps-proton-configs/` (no `sudo` needed).
 
-   ```bash
-   sudo vps-proton add ~/nl-free-01.conf
-   sudo vps-proton add ~/ch-01.conf switzerland
-   ```
+2. **Open the menu and select a config**
 
-   Or copy `.conf` files directly into `~/vps-proton-configs/` (no `sudo` needed to copy files there).
+   Run the same one-liner (or `sudo vps-proton`) and choose **1) Switch / Select VPN config**, or switch directly by name:
 
-2. **Switch / Start a connection**
-
-   Interactive selection menu:
-   ```bash
-   sudo vps-proton switch
-   ```
-
-   Or switch directly by name:
    ```bash
    sudo vps-proton switch switzerland
    ```
@@ -70,12 +60,12 @@ You can also run any command directly with the single script (for example, `bash
 
 | Command | Description |
 |---|---|
-| `sudo vps-proton install` | Install dependencies, sysctl tuning, and `vps-proton.service` |
-| `sudo vps-proton add <file.conf> [name]` | Copy a Proton `.conf` file into `~/vps-proton-configs/` |
-| `sudo vps-proton list` | List all saved configs and highlight the active one |
+| `sudo vps-proton` | Open interactive menu (switch, status, start/stop, reinstall, uninstall) |
 | `sudo vps-proton switch [name]` | Switch to a config (interactive menu if `name` is omitted) |
+| `sudo vps-proton list` | List all saved configs and highlight the active one |
 | `sudo vps-proton start` / `stop` / `restart` | Control the VPN service |
 | `sudo vps-proton status` | Show active config, WireGuard stats, SSH bypass info, and public IP |
+| `sudo vps-proton reinstall` | Reinstall / update to the latest version |
 | `sudo vps-proton uninstall [--purge]` | Stop VPN, restore original routing, and remove service/binary |
 
 ---
